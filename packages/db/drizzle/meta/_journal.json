@@ -630,6 +630,13 @@
       "when": 1793050000000,
       "tag": "0105_referrals_owner_policy",
       "breakpoints": true
+    },
+    {
+      "idx": 106,
+      "version": "7",
+      "when": 1793060000000,
+      "tag": "0106_messages_dispatched_at",
+      "breakpoints": true
     }
   ]
 }
