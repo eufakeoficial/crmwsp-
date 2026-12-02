@@ -4,17 +4,18 @@ import Script from "next/script";
 import { usePathname } from "next/navigation";
 import { useEffect, useRef, useSyncExternalStore } from "react";
 import { getConsentSnapshot, getServerConsentSnapshot, subscribeConsent } from "@/lib/consent";
-import { META_PIXEL_ID, POSTHOG_HOST, POSTHOG_KEY, flushMeta, metaPixelSnippet, setPostHog, trackMeta, trackPostHog } from "@/lib/tracking";
+import { META_PIXEL_ID, POSTHOG_HOST, POSTHOG_KEY, flushMeta, isTokenRoute, metaPixelSnippet, setPostHog, trackMeta, trackPostHog } from "@/lib/tracking";
 
 /**
  * Loads Meta Pixel and PostHog only after the visitor accepted cookies and only when the matching
  * NEXT_PUBLIC_* variable is set. Renders nothing otherwise, so there is zero cost without consent.
+ * Stays off on token routes: both trackers send the page URL, which there is a bearer secret.
  */
 export function Tracking() {
   const consent = useSyncExternalStore(subscribeConsent, getConsentSnapshot, getServerConsentSnapshot);
   const pathname = usePathname();
   const first = useRef(true);
-  const accepted = consent === "accepted";
+  const accepted = consent === "accepted" && !isTokenRoute(pathname);
 
   // PostHog: dynamic import so the SDK never ships in the initial bundle.
   useEffect(() => {

@@ -29,19 +29,19 @@ const TITLE = "m-0 text-[clamp(26px,3vw,32px)] leading-[1.15] font-extrabold tra
 /** `/q/<token>`: the quote a business sent by WhatsApp, and its accept button (ADR 0010). */
 export default function PublicQuotePage() {
   const params = useParams<{ token: string }>();
-  // Read once, then strip it from the address bar/history so it cannot leak (screenshots, history,
-  // Referer) nor reach the trackers of the root layout, which read window.location.
+  // The token stays in the URL so a reload (mobile browsers reload a backgrounded tab) still shows
+  // the quote. It cannot leak from here: no-referrer and noindex come from the layout, and the
+  // trackers of the root layout stay off on token routes (isTokenRoute).
   const [token] = useState(() => String(params.token ?? ""));
   const [state, setState] = useState<PublicQuoteState>({ status: "loading" });
   const [page] = useState(() => createPublicQuotePage(publicQuoteApi, token, setState));
   const confirmation = useRef<HTMLHeadingElement>(null);
 
   // GET only. Link previewers fetch this page without running JavaScript, so nothing here can
-  // accept on their behalf; and it runs before the trackers mounted by the root layout read the URL.
+  // accept on their behalf.
   useEffect(() => {
-    if (token && window.location.pathname !== "/q") window.history.replaceState(null, "", "/q");
     void page.load();
-  }, [page, token]);
+  }, [page]);
 
   // The accept button unmounts on success: send focus (and screen readers) to the confirmation.
   useEffect(() => {
