@@ -5,8 +5,12 @@ import { UnrecoverableError } from "bullmq";
 import { eq } from "drizzle-orm";
 import { Redis } from "ioredis";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { STORE_MEDIA_JOB } from "../media/job.js";
+import { EXTRACT_ORDER_JOB } from "../order-extraction/queue.js";
 import { processIngestMessage, processIngestStatus, tenantChannel, type EventPublisher } from "../processors.js";
+import { AI_QUEUE_NAME, AI_TURN_JOB, SEND_MESSAGE_JOB } from "../queue.js";
 import { canAdvance } from "../status.js";
+import { capturePublisher, makeCipher, seedAiTenant, type AiTenant } from "./ai-helpers.js";
 import {
   APP_URL,
   MIGRATOR_URL,
@@ -94,7 +98,9 @@ describe.skipIf(!hasEnv)("inbound processors (Postgres + Redis)", () => {
     const eventId = await ingest(app, A.token, `msg:${extId}`, textPayload(extId, "5491100000002"));
     const first = await processIngestMessage(deps, { eventId, tenantId: A.tenantId });
     const second = await processIngestMessage(deps, { eventId, tenantId: A.tenantId });
-    expect(second).toEqual({ ...first, duplicate: true });
+    // A processed event is only resumed (no ingest, no ids); nothing is pending here.
+    expect(second).toEqual({ conversationId: "", messageId: "", duplicate: true });
+    expect(first.duplicate).toBe(false);
     const rows = await withTenant(app.db, A.tenantId, (tx) =>
       tx.select().from(messages).where(eq(messages.externalId, extId)),
     );
@@ -243,7 +249,7 @@ describe.skipIf(!hasEnv)("inbound processors (Postgres + Redis)", () => {
       tx.update(conversations).set({ status: "resolved" }).where(eq(conversations.id, first.conversationId)),
     );
     const again = await processIngestMessage(deps, { eventId, tenantId: A.tenantId });
-    expect(again).toEqual({ ...first, duplicate: true });
+    expect(again).toEqual({ conversationId: "", messageId: "", duplicate: true });
     const convs = await withTenant(app.db, A.tenantId, async (tx) => {
       const [c] = await tx.select().from(contacts).where(eq(contacts.phoneE164, `+${phone}`));
       return tx.select().from(conversations).where(eq(conversations.contactId, c?.id ?? ""));
@@ -289,5 +295,174 @@ describe.skipIf(!hasEnv)("inbound processors (Postgres + Redis)", () => {
     const msg = JSON.parse(await got) as unknown;
     expect(msg).toEqual({ type: "message.received", conversationId: res.conversationId, messageId: res.messageId });
     sub.disconnect();
+  });
+});
+
+describe.skipIf(!hasEnv)("inbound dispatch: downstream jobs are owed by the event row (ADR 0028)", () => {
+  let migrator: DbHandle;
+  let app: DbHandle;
+  let t: AiTenant;
+  const cipher = makeCipher();
+  const pub = capturePublisher();
+  const provider = new GupshupProvider();
+  const PHONE = "5491100000201";
+  const resumed = { conversationId: "", messageId: "", duplicate: true };
+
+  type Call = [name: string, data: unknown, opts: unknown];
+  /** Queue that records every add; the first `failures` adds throw, as they would in a Redis outage. */
+  const fakeQueue = (failures = 0) => {
+    const calls: Call[] = [];
+    return {
+      calls,
+      add: async (name: string, data: unknown, opts?: unknown) => {
+        calls.push([name, data, opts]);
+        if (calls.length <= failures) throw new Error("redis blip");
+        return {} as never;
+      },
+    };
+  };
+  const receive = async (payload: (extId: string, phone: string) => unknown, phone = PHONE) => {
+    const extId = `wamid-${randomUUID()}`;
+    const eventId = await ingest(app, t.token, `msg:${extId}`, payload(extId, phone));
+    return { extId, data: { eventId, tenantId: t.tenantId } };
+  };
+  const event = async (eventId: string) => (await migrator.db.select().from(inboundEvents).where(eq(inboundEvents.id, eventId)))[0];
+  const messagesWith = (externalId: string) => migrator.db.select().from(messages).where(eq(messages.externalId, externalId));
+
+  beforeAll(async () => {
+    migrator = createDb(MIGRATOR_URL as string, { max: 2 });
+    app = createDb(APP_URL as string, { max: 6 });
+    t = await seedAiTenant(migrator, cipher);
+    // An AI turn is scheduled only when the conversation has AI on.
+    const [c] = await migrator.db
+      .insert(contacts)
+      .values({ tenantId: t.tenantId, phoneE164: `+${PHONE}`, name: "Ana" })
+      .returning({ id: contacts.id });
+    await migrator.db.insert(conversations).values({ tenantId: t.tenantId, contactId: c!.id, channelConnectionId: t.connectionId, aiMode: "auto" });
+  });
+
+  afterAll(async () => {
+    if (migrator) {
+      await dropTenants(migrator, [t?.tenantId].filter((x): x is string => Boolean(x)));
+      await migrator.close();
+    }
+    await app?.close();
+  });
+
+  it("a failing add fails the ingest job; the retry hands over only the missing job and ingests nothing again", async () => {
+    const media = fakeQueue();
+    const ai = fakeQueue(1);
+    const deps = { db: app.db, provider, publisher: pub.publisher, mediaQueue: media, aiQueue: ai };
+    const { extId, data } = await receive((id, phone) => imagePayload(id, phone));
+    await expect(processIngestMessage(deps, data)).rejects.toThrow("redis blip");
+
+    // The ingest is committed; the job that went through is no longer owed, the other one still is.
+    expect(media.calls.map(([name]) => name)).toEqual([STORE_MEDIA_JOB]);
+    expect(await event(data.eventId)).toMatchObject({ processedAt: expect.any(Date), dispatchedAt: null });
+    expect((await event(data.eventId))?.dispatch?.map((j) => j.name)).toEqual([AI_TURN_JOB]);
+    expect(await messagesWith(extId)).toHaveLength(1);
+
+    const published = pub.events.length;
+    expect(await processIngestMessage(deps, data)).toEqual(resumed);
+    const [m] = await messagesWith(extId);
+    expect(ai.calls.map(([name]) => name)).toEqual([AI_TURN_JOB, AI_TURN_JOB]);
+    expect(ai.calls.at(-1)).toEqual([
+      AI_TURN_JOB,
+      { tenantId: t.tenantId, conversationId: m?.conversationId, triggerMessageId: m?.id },
+      expect.objectContaining({ jobId: `ai-turn-${m?.id}` }),
+    ]);
+    expect(media.calls).toHaveLength(1);
+    expect(pub.events).toHaveLength(published);
+    expect(await messagesWith(extId)).toHaveLength(1);
+    expect(await event(data.eventId)).toMatchObject({ dispatch: [], dispatchedAt: expect.any(Date) });
+  });
+
+  it("an order-candidate photo goes to order extraction instead of the AI turn; a lost add is retried alone", async () => {
+    const extraction = fakeQueue(1);
+    const ai = fakeQueue();
+    const deps = { db: app.db, provider, publisher: pub.publisher, mediaQueue: fakeQueue(), orderExtractionQueue: extraction, aiQueue: ai };
+    const { extId, data } = await receive((id, phone) => imagePayload(id, phone));
+    await expect(processIngestMessage(deps, data)).rejects.toThrow("redis blip");
+
+    expect(await processIngestMessage(deps, data)).toEqual(resumed);
+    const [m] = await messagesWith(extId);
+    expect(extraction.calls.map(([name]) => name)).toEqual([EXTRACT_ORDER_JOB, EXTRACT_ORDER_JOB]);
+    expect(extraction.calls.at(-1)).toEqual([
+      EXTRACT_ORDER_JOB,
+      { tenantId: t.tenantId, conversationId: m?.conversationId, messageId: m?.id },
+      expect.objectContaining({ jobId: `extract-order-${m?.id}` }),
+    ]);
+    expect(ai.calls).toEqual([]);
+  });
+
+  it("the opt-out confirmation is owed by the event too", async () => {
+    const outbound = fakeQueue(1);
+    const deps = { db: app.db, provider, publisher: pub.publisher, outboundQueue: outbound };
+    const { extId, data } = await receive((id, phone) => textPayload(id, phone, "BAJA"), "5491100000202");
+    await expect(processIngestMessage(deps, data)).rejects.toThrow("redis blip");
+
+    expect(await processIngestMessage(deps, data)).toEqual(resumed);
+    const [inbound] = await messagesWith(extId);
+    const confirmations = await migrator.db
+      .select()
+      .from(messages)
+      .where(eq(messages.clientMessageId, inbound!.id));
+    expect(confirmations).toHaveLength(1);
+    expect(outbound.calls.map(([name]) => name)).toEqual([SEND_MESSAGE_JOB, SEND_MESSAGE_JOB]);
+    expect(outbound.calls.at(-1)).toEqual([SEND_MESSAGE_JOB, { tenantId: t.tenantId, messageId: confirmations[0]!.id }, expect.objectContaining({ jobId: confirmations[0]!.id })]);
+  });
+
+  it("a processed event with pending jobs is resumed: nothing is ingested, only the owed job is sent", async () => {
+    const { extId, data } = await receive((id, phone) => textPayload(id, phone), "5491100000203");
+    const owed = {
+      queue: AI_QUEUE_NAME,
+      name: AI_TURN_JOB,
+      data: { tenantId: t.tenantId, conversationId: randomUUID(), triggerMessageId: randomUUID() },
+      jobId: `ai-turn-${randomUUID()}`,
+    };
+    await migrator.db.update(inboundEvents).set({ processedAt: new Date(), dispatch: [owed] }).where(eq(inboundEvents.id, data.eventId));
+    const ai = fakeQueue();
+    const published = pub.events.length;
+
+    expect(await processIngestMessage({ db: app.db, provider, publisher: pub.publisher, aiQueue: ai }, data)).toEqual(resumed);
+    expect(ai.calls).toEqual([[AI_TURN_JOB, owed.data, expect.objectContaining({ jobId: owed.jobId })]]);
+    expect(await messagesWith(extId)).toHaveLength(0);
+    expect(await migrator.db.select().from(contacts).where(eq(contacts.phoneE164, "+5491100000203"))).toHaveLength(0);
+    expect(pub.events).toHaveLength(published);
+    expect(await event(data.eventId)).toMatchObject({ dispatch: [], dispatchedAt: expect.any(Date) });
+  });
+
+  it("an event that owes nothing is closed in the same transaction, so the sweep never picks it up again", async () => {
+    const out = randomUUID();
+    const eventId = await ingest(app, t.token, `status:${out}:delivered`, statusPayload(out, "delivered"));
+    expect((await event(eventId))?.dispatchedAt).toBeNull();
+
+    await processIngestStatus({ db: app.db, provider, publisher: pub.publisher }, { eventId, tenantId: t.tenantId });
+    expect(await event(eventId)).toMatchObject({ processedAt: expect.any(Date), dispatch: [], dispatchedAt: expect.any(Date) });
+  });
+
+  it("a processed event with nothing pending is a no-op on replay", async () => {
+    const { data } = await receive((id, phone) => textPayload(id, phone), "5491100000204");
+    await processIngestMessage({ db: app.db, provider, publisher: pub.publisher }, data);
+    expect(await event(data.eventId)).toMatchObject({ dispatch: [], dispatchedAt: expect.any(Date) });
+
+    const queue = fakeQueue();
+    const published = pub.events.length;
+    expect(await processIngestMessage({ db: app.db, provider, publisher: pub.publisher, aiQueue: queue }, data)).toEqual(resumed);
+    expect(queue.calls).toEqual([]);
+    expect(pub.events).toHaveLength(published);
+  });
+
+  it("a row processed before the outbox existed owes nothing: a replay resumes, ingests nothing and closes it", async () => {
+    const { extId, data } = await receive((id, phone) => textPayload(id, phone), "5491100000205");
+    // As migration 0107 leaves it: `dispatch` and `dispatched_at` are both NULL.
+    await migrator.db.update(inboundEvents).set({ processedAt: new Date() }).where(eq(inboundEvents.id, data.eventId));
+    const published = pub.events.length;
+
+    expect(await processIngestMessage({ db: app.db, provider, publisher: pub.publisher }, data)).toEqual(resumed);
+    expect(await messagesWith(extId)).toHaveLength(0);
+    expect(await migrator.db.select().from(contacts).where(eq(contacts.phoneE164, "+5491100000205"))).toHaveLength(0);
+    expect(pub.events).toHaveLength(published);
+    expect(await event(data.eventId)).toMatchObject({ dispatch: [], dispatchedAt: expect.any(Date) });
   });
 });

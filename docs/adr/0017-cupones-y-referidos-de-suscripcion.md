@@ -96,5 +96,11 @@ ninguna vía para que un tenant fije su propio precio ni se marque un período c
   ese cupón (otro plan o período) hasta pagar o pasadas 24 h.
 - Un reembolso de un cobro con cupón no devuelve el uso; tampoco devuelve créditos de referido
   consumidos.
-- Un cobro pendiente cuya reserva de créditos venció y otro cobro que los reservó de nuevo pueden
-  pagarse ambos con descuento (fuga acotada a cobros abiertos > 24 h).
+- Un cobro cuya reserva de créditos venció y otro que los reservó de nuevo pueden pagarse ambos con
+  descuento, pero nunca con los mismos créditos. Desde la migración 0108 (hallazgo PAG-01 de la
+  auditoría de diciembre de 2026) el hook de pago consume los `referral_credits` que aplicó el cobro:
+  primero los que aún retiene, después los que no retiene nadie y, por último, los que retiene otro
+  cobro, del más antiguo al más reciente. Si aún falta alguno, la liquidación no falla (el dinero se
+  cobró con descuento): el cobro queda con `referral_credit_shortfall > 0` y se audita como
+  `referral.credit_shortfall` en `platform_audit_events`, igual que `over_cap` en los cupones. La
+  reserva sigue venciendo a las 24 h.

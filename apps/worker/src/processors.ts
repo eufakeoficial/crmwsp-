@@ -11,6 +11,7 @@ import {
   messages,
   withTenant,
   type Database,
+  type InboundDispatchJob,
   type Transaction,
   isActiveChatConnection,
 } from "@crmwsp/db";
@@ -18,11 +19,12 @@ import { OPT_OUT_CONFIRMATION_TEXT } from "@crmwsp/domain";
 import { BSP_HEADER, type InboundWebhookResult, type NormalizedInboundMessage, type WhatsAppProvider } from "@crmwsp/whatsapp";
 import { UnrecoverableError, type Queue } from "bullmq";
 import { and, eq, inArray, ne, sql } from "drizzle-orm";
+import { UNRECOVERABLE_ERROR_PREFIX, flushDispatch, isEventProcessed } from "./inbound-dispatch.js";
 import {
-  AI_JOB_OPTIONS,
+  AI_QUEUE_NAME,
   AI_TURN_JOB,
+  OUTBOUND_QUEUE_NAME,
   SEND_MESSAGE_JOB,
-  SEND_MESSAGE_JOB_OPTIONS,
   aiTurnJobId,
   type SendMessageJobData,
   type AiTurnJobData,
@@ -32,9 +34,9 @@ import { previousStatusesFor } from "./status.js";
 import { applyBroadcastStatus, recordMarketingOptOut } from "./broadcasts/consent.js";
 import { cancelFollowUpsForConversation } from "./followups/pg-store.js";
 import { contactAutomationsPaused, routeInbound } from "./inbox/routing.js";
-import { STORE_MEDIA_JOB, STORE_MEDIA_JOB_OPTIONS, storeMediaJobId, type StoreMediaJobData } from "./media/job.js";
-import { enqueueOwnerCommand, ownerModeHook } from "./owner-mode/ingest-hook.js";
-import { enqueueOrderExtraction } from "./order-extraction/queue.js";
+import { MEDIA_QUEUE_NAME, STORE_MEDIA_JOB, storeMediaJobId, type StoreMediaJobData } from "./media/job.js";
+import { ownerCommandJob, ownerModeHook } from "./owner-mode/ingest-hook.js";
+import { orderExtractionJob } from "./order-extraction/queue.js";
 import { isSubscriptionRestricted } from "./subscription-billing/index.js";
 import type { AlertMailer } from "./platform-alerts.js";
 
@@ -86,17 +88,6 @@ export interface IngestMessageResult {
   ownerCommandId?: string;
 }
 
-interface IngestTxResult extends IngestMessageResult {
-  /** True when an AI turn must be scheduled after commit. */
-  scheduleAiTurn: boolean;
-  /** Attachment whose bytes must be copied to object storage after commit. */
-  attachmentId?: string | null;
-  /** Mime type of that attachment (F4 order detection decides on it). */
-  mediaMimeType?: string | null;
-  /** Outbound opt-out confirmation to send after commit (first opt-out only). */
-  confirmationMessageId?: string | null;
-}
-
 export interface IngestStatusResult {
   updated: boolean;
   messageId?: string;
@@ -134,8 +125,13 @@ export async function loadResult<K extends "message" | "status" | "account">(
   return { event, result };
 }
 
-export async function markProcessed(tx: Transaction, eventId: string): Promise<void> {
-  await tx.update(inboundEvents).set({ processedAt: new Date(), error: null }).where(eq(inboundEvents.id, eventId));
+/** Closes the event; `dispatch` lists the jobs flushDispatch still has to hand over after commit. */
+export async function markProcessed(tx: Transaction, eventId: string, dispatch: InboundDispatchJob[] = []): Promise<void> {
+  const processedAt = new Date();
+  await tx
+    .update(inboundEvents)
+    .set({ processedAt, error: null, dispatch, dispatchedAt: dispatch.length ? null : processedAt })
+    .where(eq(inboundEvents.id, eventId));
 }
 
 function messageBody(m: NormalizedInboundMessage): string | null {
@@ -161,7 +157,11 @@ async function publish(deps: ProcessorDeps, tenantId: string, event: InboxEvent)
 export async function processIngestMessage(deps: ProcessorDeps, data: unknown): Promise<IngestMessageResult> {
   const { eventId, tenantId } = assertJobData(data);
 
-  const out = await withTenant(deps.db, tenantId, async (tx): Promise<IngestTxResult> => {
+  const out = await withTenant(deps.db, tenantId, async (tx): Promise<IngestMessageResult> => {
+    // A processed event is only resumed. Running the ingest again would hit the replay guard below,
+    // which closes the event and would wipe the jobs it still owes.
+    if (await isEventProcessed(tx, eventId)) return { conversationId: "", messageId: "", duplicate: true };
+
     const { event, result } = await loadResult(tx, deps.provider, eventId, "message");
     const m = result.message;
     const connectionId = event.channelConnectionId;
@@ -184,7 +184,6 @@ export async function processIngestMessage(deps: ProcessorDeps, data: unknown): 
         conversationId: target?.conversationId ?? "",
         messageId: target?.id ?? "",
         duplicate: true,
-        scheduleAiTurn: false,
         ...(target ? { reactedMessageId: target.id } : {}),
       };
     }
@@ -199,13 +198,14 @@ export async function processIngestMessage(deps: ProcessorDeps, data: unknown): 
       .limit(1);
     if (already) {
       await markProcessed(tx, eventId);
-      return { conversationId: already.conversationId, messageId: already.id, duplicate: true, scheduleAiTurn: false };
+      return { conversationId: already.conversationId, messageId: already.id, duplicate: true };
     }
 
     const owner = await ownerModeHook(tx, { tenantId, channelConnectionId: connectionId, fromE164: m.from, externalId: m.externalId, body: messageBody(m) });
     if (owner) {
-      await markProcessed(tx, eventId);
-      return { conversationId: "", messageId: "", duplicate: owner.duplicate, scheduleAiTurn: false, ownerCommandId: owner.commandId };
+      const jobs = !owner.duplicate && deps.ownerQueue ? [ownerCommandJob(tenantId, owner.commandId)] : [];
+      await markProcessed(tx, eventId, jobs);
+      return { conversationId: "", messageId: "", duplicate: owner.duplicate, ownerCommandId: owner.commandId };
     }
 
     const [contact] = await tx
@@ -282,7 +282,7 @@ export async function processIngestMessage(deps: ProcessorDeps, data: unknown): 
         .limit(1);
       if (!existing) throw new Error("duplicate message not found");
       await markProcessed(tx, eventId);
-      return { conversationId: existing.conversationId, messageId: existing.id, duplicate: true, scheduleAiTurn: false };
+      return { conversationId: existing.conversationId, messageId: existing.id, duplicate: true };
     }
 
     await enqueueWebhookEvent(tx, tenantId, "message.received", {
@@ -385,75 +385,42 @@ export async function processIngestMessage(deps: ProcessorDeps, data: unknown): 
       scheduleAiTurn = Boolean(llm) && !(await isTenantAiPaused(tx)) && !(await isSubscriptionRestricted(tx, now));
     }
 
-    await markProcessed(tx, eventId);
-    return {
-      conversationId: conversation.id,
-      messageId: inserted.id,
-      duplicate: false,
-      scheduleAiTurn,
-      attachmentId,
-      mediaMimeType: m.media?.mimeType ?? null,
-      confirmationMessageId,
-    };
-  });
-  const { scheduleAiTurn, attachmentId, mediaMimeType, confirmationMessageId, ...result } = out;
-  if (confirmationMessageId && deps.outboundQueue) {
-    const data: SendMessageJobData = { tenantId, messageId: confirmationMessageId };
-    try {
-      await deps.outboundQueue.add(SEND_MESSAGE_JOB, data, { ...SEND_MESSAGE_JOB_OPTIONS, jobId: confirmationMessageId });
-    } catch (err) {
-      (deps.logger ?? silent).warn(`could not enqueue opt-out confirmation (${err instanceof Error ? err.name : "unknown"})`);
+    // Downstream jobs are recorded on the event and handed over after the commit (flushDispatch).
+    const dispatch: InboundDispatchJob[] = [];
+    if (confirmationMessageId && deps.outboundQueue) {
+      const data: SendMessageJobData = { tenantId, messageId: confirmationMessageId };
+      dispatch.push({ queue: OUTBOUND_QUEUE_NAME, name: SEND_MESSAGE_JOB, data, jobId: confirmationMessageId });
     }
-  }
-  if (result.reactedMessageId) {
-    await publish(deps, tenantId, { type: "message.status", conversationId: result.conversationId, messageId: result.reactedMessageId });
-    return result;
-  }
-  if (result.ownerCommandId) {
-    if (!result.duplicate) await enqueueOwnerCommand(deps.ownerQueue, tenantId, result.ownerCommandId, deps.logger ?? silent);
-    return result;
-  }
-
-  if (!result.duplicate) {
-    await publish(deps, tenantId, {
-      type: "message.received",
-      conversationId: result.conversationId,
-      messageId: result.messageId,
-    });
     if (attachmentId && deps.mediaQueue) {
       const data: StoreMediaJobData = { tenantId, attachmentId };
-      try {
-        await deps.mediaQueue.add(STORE_MEDIA_JOB, data, { ...STORE_MEDIA_JOB_OPTIONS, jobId: storeMediaJobId(attachmentId) });
-      } catch (err) {
-        // The message is committed; the attachment keeps storage_key null and is still playable via the BSP.
-        (deps.logger ?? silent).warn(`could not enqueue store-media (${err instanceof Error ? err.name : "unknown"})`);
-      }
+      dispatch.push({ queue: MEDIA_QUEUE_NAME, name: STORE_MEDIA_JOB, data, jobId: storeMediaJobId(attachmentId) });
     }
     // F4: an order-candidate media message (audio/photo/PDF) goes to order extraction INSTEAD of the
     // AI turn; the extraction replies with the order or schedules the AI turn itself (one reply).
-    const extracting =
-      scheduleAiTurn &&
-      deps.aiQueue !== undefined &&
-      attachmentId !== null &&
-      attachmentId !== undefined &&
-      (await enqueueOrderExtraction(
-        deps.orderExtractionQueue,
-        { tenantId, conversationId: result.conversationId, messageId: result.messageId },
-        mediaMimeType,
-        deps.logger ?? silent,
-      ));
-    if (scheduleAiTurn && deps.aiQueue && !extracting) {
-      const data: AiTurnJobData = { tenantId, conversationId: result.conversationId, triggerMessageId: result.messageId };
-      try {
-        await deps.aiQueue.add(AI_TURN_JOB, data, { ...AI_JOB_OPTIONS, jobId: aiTurnJobId(result.messageId) });
-      } catch (err) {
-        // The message is committed and visible in the inbox; a retry of this job would be a
-        // duplicate and would not re-enqueue, so do not fail the ingest.
-        (deps.logger ?? silent).warn(`could not enqueue ai-turn (${err instanceof Error ? err.name : "unknown"})`);
-      }
+    if (scheduleAiTurn && deps.aiQueue) {
+      const ids = { tenantId, conversationId: inserted.conversationId };
+      const turn: AiTurnJobData = { ...ids, triggerMessageId: inserted.id };
+      dispatch.push(
+        (deps.orderExtractionQueue ? orderExtractionJob({ ...ids, messageId: inserted.id }, m.media?.mimeType) : null) ?? {
+          queue: AI_QUEUE_NAME,
+          name: AI_TURN_JOB,
+          data: turn,
+          jobId: aiTurnJobId(inserted.id),
+        },
+      );
     }
+
+    await markProcessed(tx, eventId, dispatch);
+    return { conversationId: conversation.id, messageId: inserted.id, duplicate: false };
+  });
+
+  if (out.reactedMessageId) {
+    await publish(deps, tenantId, { type: "message.status", conversationId: out.conversationId, messageId: out.reactedMessageId });
+  } else if (!out.duplicate && !out.ownerCommandId) {
+    await publish(deps, tenantId, { type: "message.received", conversationId: out.conversationId, messageId: out.messageId });
   }
-  return result;
+  await flushDispatch(deps, tenantId, eventId);
+  return out;
 }
 
 /** Applies a delivery status, only when it moves the message forward. */
@@ -502,16 +469,23 @@ export async function processIngestStatus(deps: ProcessorDeps, data: unknown): P
   return out;
 }
 
-/** Error text safe to persist: never driver messages (drizzle embeds query params there). */
+/**
+ * Error text safe to persist: never driver messages (drizzle embeds query params there). A
+ * failure BullMQ will not retry (UnrecoverableError) is marked with `UNRECOVERABLE_ERROR_PREFIX`,
+ * which is what tells the sweep never to replay the event; every other failure is transient to it.
+ */
 export function safeErrorText(err: unknown): string {
-  if (err instanceof UnrecoverableError) return `unrecoverable: ${err.message}`.slice(0, 500);
+  if (err instanceof UnrecoverableError) return `${UNRECOVERABLE_ERROR_PREFIX}${err.message}`.slice(0, 500);
   const e = err as { name?: unknown; code?: unknown; cause?: { code?: unknown } } | undefined;
   const code = e?.cause?.code ?? e?.code;
   const name = typeof e?.name === "string" ? e.name : "Error";
   return typeof code === "string" ? `${name} (pg ${code})` : name;
 }
 
-/** Records the failure on inbound_events.error (own transaction; the failed one rolled back). */
+/**
+ * Records the failure on inbound_events.error (own transaction; the failed one rolled back). The
+ * sweep replays the event later unless the text marks the failure as permanent.
+ */
 export async function recordFailure(db: Database, data: unknown, err: unknown): Promise<void> {
   const d = data as Partial<InboundJobData> | null;
   if (!d || !isUuid(d.tenantId) || !isUuid(d.eventId)) return;

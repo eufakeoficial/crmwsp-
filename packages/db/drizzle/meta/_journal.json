@@ -623,6 +623,34 @@
       "when": 1793040000000,
       "tag": "0104_quote_unanswered",
       "breakpoints": true
+    },
+    {
+      "idx": 105,
+      "version": "7",
+      "when": 1793050000000,
+      "tag": "0105_referrals_owner_policy",
+      "breakpoints": true
+    },
+    {
+      "idx": 106,
+      "version": "7",
+      "when": 1793060000000,
+      "tag": "0106_messages_dispatched_at",
+      "breakpoints": true
+    },
+    {
+      "idx": 107,
+      "version": "7",
+      "when": 1793070000000,
+      "tag": "0107_inbound_events_dispatch",
+      "breakpoints": true
+    },
+    {
+      "idx": 108,
+      "version": "7",
+      "when": 1793080000000,
+      "tag": "0108_referral_credit_double_spend",
+      "breakpoints": true
     }
   ]
 }

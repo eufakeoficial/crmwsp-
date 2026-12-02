@@ -16,9 +16,14 @@ import {
 
 export type WebhookOutcome = "accepted" | "unknown-token";
 
-/** Job options: 5 attempts with exponential backoff; jobId = eventId dedupes in BullMQ too. */
+/**
+ * Job options: jobId = eventId dedupes in BullMQ too. Eight attempts with exponential backoff
+ * (1 + 2 + ... + 64 s) keep a job retrying for about two minutes, so a brief Postgres or Redis
+ * blip is ridden out here. Must match the worker's INBOUND_JOB_OPTIONS
+ * (apps/worker/src/inbound-dispatch.ts), whose sweep relies on that window.
+ */
 export const INBOUND_JOB_OPTIONS = {
-  attempts: 5,
+  attempts: 8,
   backoff: { type: "exponential", delay: 1_000 },
   removeOnComplete: { age: 24 * 3600, count: 10_000 },
   removeOnFail: { age: 7 * 24 * 3600 },

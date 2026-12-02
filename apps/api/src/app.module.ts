@@ -8,7 +8,7 @@ import { WhatsappProfileModule } from "./whatsapp-profile/whatsapp-profile.modul
 import { AppErrorFilter } from "./common/error.filter.js";
 import { DbModule } from "./db/db.module.js";
 import { EventsModule } from "./events/events.module.js";
-import { HealthController } from "./health.controller.js";
+import { HealthModule } from "./health.module.js";
 import { InboxModule } from "./inbox/inbox.module.js";
 import { KnowledgeModule } from "./knowledge/knowledge.module.js";
 import { SalesModule } from "./sales/sales.module.js";
@@ -37,8 +37,7 @@ import { SupportModule } from "./support/support.module.js";
 import { SupportEmailModule } from "./support-email/support-email.module.js";
 
 @Module({
-  imports: [DbModule, StorageModule, AuthModule, TenantModule, WebhooksModule, ChannelsModule, WhatsappProfileModule, InboxModule, EventsModule, AiModule, KnowledgeModule, SalesModule, CommerceModule, PaymentsModule, MetricsModule, AnalyticsModule, FollowUpsModule, NotificationsModule, PaymentReviewsModule, IntegrationsModule, BillingModule, AdsModule, DevelopersModule, BroadcastsModule, ContactsModule, SettingsModule, OwnerModeModule, TeamModule, PlatformModule, PublicAssistantModule, BookingsModule, SupportModule, SupportEmailModule],
-  controllers: [HealthController],
+  imports: [DbModule, HealthModule, StorageModule, AuthModule, TenantModule, WebhooksModule, ChannelsModule, WhatsappProfileModule, InboxModule, EventsModule, AiModule, KnowledgeModule, SalesModule, CommerceModule, PaymentsModule, MetricsModule, AnalyticsModule, FollowUpsModule, NotificationsModule, PaymentReviewsModule, IntegrationsModule, BillingModule, AdsModule, DevelopersModule, BroadcastsModule, ContactsModule, SettingsModule, OwnerModeModule, TeamModule, PlatformModule, PublicAssistantModule, BookingsModule, SupportModule, SupportEmailModule],
   providers: [{ provide: APP_FILTER, useClass: AppErrorFilter }],
 })
 export class AppModule {}

@@ -53,6 +53,8 @@ export const messages = pgTable(
     /** Who reacted: the contact (to our message) or ai/user (to the contact's message). */
     reactionBy: messageAuthor("reaction_by"),
     sentAt: timestamp("sent_at", { withTimezone: true }),
+    /** Claim of the worker attempt that sends the message (ADR 0027): set before the BSP is called, cleared when the send is retried. */
+    dispatchedAt: timestamp("dispatched_at", { withTimezone: true }),
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
   },
   // Explicit return type breaks the messages <-> ai_actions type inference cycle.

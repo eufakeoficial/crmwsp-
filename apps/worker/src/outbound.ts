@@ -19,7 +19,7 @@ import {
 } from "@crmwsp/db";
 import type { SendResult, WhatsAppConnection, WhatsAppProvider } from "@crmwsp/whatsapp";
 import { UnrecoverableError, Worker, type ConnectionOptions, type Job } from "bullmq";
-import { and, desc, eq, sql } from "drizzle-orm";
+import { and, desc, eq, isNull, sql } from "drizzle-orm";
 import type { MediaStore } from "./media/store.js";
 import { TTS_API_KEY_PURPOSE, sendVoiceOrText, type VoiceDeps } from "./voice.js";
 import { alertInvalidCredentials, isProviderAuthError } from "./notifications/channel-credentials.js";
@@ -239,8 +239,111 @@ async function publish(deps: SendDeps, tenantId: string, event: InboxEvent): Pro
 }
 
 /**
+ * Lower bound for how long a claimed message may still be inside its provider call on another
+ * worker: BSP HTTP timeout (15 s) + BullMQ stalled-job interval (30 s), rounded up.
+ */
+const DISPATCH_GRACE_MS = 60_000;
+
+/** Error of a message the BSP may already have received. It is never sent again automatically. */
+const SEND_UNCERTAIN_ERROR = {
+  code: "send_uncertain",
+  message: "Delivery could not be confirmed. Check the phone before resending.",
+};
+
+/** What an attempt learned about its provider calls. */
+interface DispatchState {
+  dispatched: boolean;
+  providerFailed: boolean;
+}
+
+/** Provider view that records every send (voice replies included) in `state` for the attempt using it. */
+function trackDispatch(provider: WhatsAppProvider): { provider: WhatsAppProvider; state: DispatchState } {
+  const state: DispatchState = { dispatched: false, providerFailed: false };
+  const track =
+    <A extends unknown[]>(call: (...args: A) => Promise<SendResult>) =>
+    async (...args: A): Promise<SendResult> => {
+      state.dispatched = true;
+      try {
+        return await call(...args);
+      } catch (err) {
+        state.providerFailed = true;
+        throw err;
+      }
+    };
+  const tracked = Object.create(provider) as WhatsAppProvider;
+  tracked.sendText = track(provider.sendText.bind(provider));
+  tracked.sendMedia = track(provider.sendMedia.bind(provider));
+  tracked.sendTemplate = track(provider.sendTemplate.bind(provider));
+  return { provider: tracked, state };
+}
+
+/**
+ * Claims the queued message for this attempt, or says why it could not: an earlier attempt
+ * dispatched it without recording the outcome (`unconfirmed`), or there is nothing left to send.
+ */
+async function claimDispatch(db: Database, tenantId: string, messageId: string): Promise<{ claimed: boolean; unconfirmed: Date | null }> {
+  for (;;) {
+    const [claim] = await withTenant(db, tenantId, (tx) =>
+      tx.update(messages)
+        .set({ dispatchedAt: sql`now()` })
+        .where(and(eq(messages.id, messageId), eq(messages.status, "queued"), isNull(messages.dispatchedAt)))
+        .returning({ id: messages.id }),
+    );
+    if (claim) return { claimed: true, unconfirmed: null };
+    const [row] = await withTenant(db, tenantId, (tx) =>
+      tx.select({ status: messages.status, externalId: messages.externalId, dispatchedAt: messages.dispatchedAt })
+        .from(messages)
+        .where(eq(messages.id, messageId)),
+    );
+    if (row?.status !== "queued" || row.externalId !== null) return { claimed: false, unconfirmed: null };
+    if (row.dispatchedAt !== null) return { claimed: false, unconfirmed: row.dispatchedAt };
+    // The attempt that held the claim released it between the claim and this read: claim again.
+  }
+}
+
+/** Gives the claim back so a later attempt can send; a message that was sent keeps its marker. */
+function releaseClaim(db: Database, tenantId: string, messageId: string): Promise<unknown> {
+  return withTenant(db, tenantId, (tx) =>
+    tx.update(messages).set({ dispatchedAt: null }).where(and(eq(messages.id, messageId), isNull(messages.externalId))),
+  );
+}
+
+/** Fails a message whose request reached the BSP without a recorded outcome, like a permanent send failure. */
+async function failUncertain(deps: SendDeps, tenantId: string, messageId: string): Promise<SendMessageResult> {
+  const result = await withTenant(deps.db, tenantId, async (tx) => {
+    const [row] = await tx
+      .select({ conversationId: messages.conversationId, recipientId: broadcastRecipients.id })
+      .from(messages)
+      .leftJoin(broadcastRecipients, eq(broadcastRecipients.messageId, messages.id))
+      .where(and(eq(messages.id, messageId), eq(messages.status, "queued"), isNull(messages.externalId)))
+      .limit(1);
+    if (!row) return { res: { outcome: "skipped", reason: "not-queued" } as SendMessageResult };
+    const [failed] = await tx
+      .update(messages)
+      .set({ status: "failed", error: SEND_UNCERTAIN_ERROR })
+      .where(and(eq(messages.id, messageId), eq(messages.status, "queued")))
+      .returning({ id: messages.id });
+    if (!failed) return { res: { outcome: "skipped", reason: "not-queued" } as SendMessageResult };
+    if (row.recipientId) {
+      await tx
+        .update(broadcastRecipients)
+        .set({ status: "failed", error: SEND_UNCERTAIN_ERROR, updatedAt: new Date() })
+        .where(and(eq(broadcastRecipients.id, row.recipientId), eq(broadcastRecipients.status, "pending")));
+    }
+    return { res: { outcome: "failed" } as SendMessageResult, conversationId: row.conversationId };
+  });
+  if (result.res.outcome !== "failed") return result.res;
+  (deps.logger ?? silent).warn(`send-message ${messageId} dispatched but unconfirmed: failed as send_uncertain`);
+  if (result.conversationId) {
+    await publish(deps, tenantId, { type: "message.status", conversationId: result.conversationId, messageId });
+  }
+  return result.res;
+}
+
+/**
  * Sends one queued outbound message through the BSP. Idempotent: a message that
- * already has an external_id (or is no longer queued) is never re-sent. The text
+ * already has an external_id (or is no longer queued) is never re-sent, and a request that reached
+ * the BSP without a recorded outcome is failed as `send_uncertain` instead of sent again. The text
  * and the API key are never logged.
  */
 export async function processSendMessage(
@@ -249,11 +352,24 @@ export async function processSendMessage(
   attempt: SendAttempt = { attemptsMade: 0, maxAttempts: SEND_MESSAGE_MAX_ATTEMPTS },
 ): Promise<SendMessageResult> {
   const { tenantId, messageId } = assertSendData(data);
+  const lastAttempt = attempt.attemptsMade + 1 >= attempt.maxAttempts;
 
-  // One transaction per attempt. The message row is locked with FOR UPDATE SKIP LOCKED
-  // for the whole send: a second worker processing the same job concurrently (e.g. a
-  // stalled-job re-run) skips it instead of calling the BSP again.
-  const result = await withTenant(deps.db, tenantId, async (tx) => {
+  // The claim commits before the BSP is called and survives rollbacks, so a dispatched message can
+  // never look unsent. It is what stops two workers from sending the same message.
+  const claim = await claimDispatch(deps.db, tenantId, messageId);
+  if (claim.unconfirmed) {
+    if (Date.now() - claim.unconfirmed.getTime() < DISPATCH_GRACE_MS && !lastAttempt) {
+      // Possibly a duplicate job next to a slow first worker: retry later, touch nothing.
+      (deps.logger ?? silent).warn(`send-message ${messageId}: an earlier attempt may still be sending it`);
+      throw new Error(`send-message ${messageId}: an earlier attempt may still be sending it`);
+    }
+    return failUncertain(deps, tenantId, messageId);
+  }
+
+  // One transaction per attempt; the message row stays locked for the whole send.
+  const { provider, state } = trackDispatch(deps.provider);
+  const uncertain = () => state.dispatched && !state.providerFailed;
+  const send = withTenant(deps.db, tenantId, async (tx) => {
     const [loaded] = await tx
       .select({
         status: messages.status,
@@ -319,7 +435,7 @@ export async function processSendMessage(
       if (!loaded.credentials || !loaded.appName) throw new UnrecoverableError("channel has no credentials");
       const apiKey = deps.cipher.decrypt(loaded.credentials, { tenantId, purpose: GUPSHUP_API_KEY_PURPOSE });
       const conn = { provider: loaded.provider, apiKey, appName: loaded.appName, sourcePhone: loaded.sourcePhone };
-      const voiced = await maybeSendVoice(deps, tx, {
+      const voiced = await maybeSendVoice({ ...deps, provider }, tx, {
         tenantId,
         messageId,
         conversationId: loaded.conversationId,
@@ -340,7 +456,7 @@ export async function processSendMessage(
         ? await tx.select({ storageKey: attachments.storageKey }).from(attachments).where(eq(attachments.messageId, messageId)).limit(1)
         : [];
       const { externalId } = await dispatchOutbound(
-        deps.provider,
+        provider,
         conn,
         loaded.to,
         {
@@ -376,10 +492,9 @@ export async function processSendMessage(
       }
       return { res: { outcome: "sent", externalId } as SendMessageResult, conversationId: loaded.conversationId };
     } catch (err) {
-      const lastAttempt = attempt.attemptsMade + 1 >= attempt.maxAttempts;
-      if (isRetryable(err) && !lastAttempt) {
+      if (uncertain() || (isRetryable(err) && !lastAttempt)) {
         (deps.logger ?? silent).warn(`send-message ${messageId} transient failure (attempt ${attempt.attemptsMade + 1})`);
-        throw err; // rolls back; BullMQ retries
+        throw err; // rolls back; the claim stays whenever the BSP was already called
       }
       await tx
         .update(messages)
@@ -399,9 +514,23 @@ export async function processSendMessage(
       return { res: { outcome: "failed" } as SendMessageResult, conversationId: loaded.conversationId };
     }
   });
+
+  let result: { res: SendMessageResult; conversationId?: string };
+  try {
+    result = await send;
+  } catch (err) {
+    if (uncertain()) {
+      // The BSP may hold the message: keep the claim, no retry may send it again.
+      if (isRetryable(err) && !lastAttempt) throw err;
+      return failUncertain(deps, tenantId, messageId);
+    }
+    if (claim.claimed) await releaseClaim(deps.db, tenantId, messageId);
+    throw err;
+  }
   if (result.conversationId) {
     await publish(deps, tenantId, { type: "message.status", conversationId: result.conversationId, messageId });
   }
+  if (claim.claimed && !uncertain()) await releaseClaim(deps.db, tenantId, messageId);
   return result.res;
 }
 
