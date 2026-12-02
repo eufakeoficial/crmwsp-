@@ -1,7 +1,15 @@
-import { channelProvider, inboundEvents, withTenant, type Database, type InboundDispatchJob, type Transaction } from "@crmwsp/db";
+import {
+  channelProvider,
+  inboundEventUnfinished,
+  inboundEvents,
+  withTenant,
+  type Database,
+  type InboundDispatchJob,
+  type Transaction,
+} from "@crmwsp/db";
 import { BSP_HEADER, type WhatsAppProvider } from "@crmwsp/whatsapp";
 import { UnrecoverableError, Worker, type ConnectionOptions, type Job, type JobsOptions, type Queue } from "bullmq";
-import { and, asc, eq, gt, inArray, isNotNull, isNull, lt, notLike, or, sql } from "drizzle-orm";
+import { and, asc, eq, gt, inArray, isNotNull, isNull, lt, notLike, or, sql, type SQL } from "drizzle-orm";
 import { MEDIA_QUEUE_NAME, STORE_MEDIA_JOB, STORE_MEDIA_JOB_OPTIONS } from "./media/job.js";
 import { OWNER_COMMAND_JOB, OWNER_COMMAND_JOB_OPTIONS, OWNER_MODE_QUEUE_NAME } from "./owner-mode/queue.js";
 import { EXTRACT_ORDER_JOB, EXTRACT_ORDER_JOB_OPTIONS, ORDER_EXTRACTION_QUEUE_NAME } from "./order-extraction/queue.js";
@@ -27,13 +35,30 @@ export const INBOUND_SWEEP_EVERY_MS = 60_000;
 export const INBOUND_SWEEP_MIN_AGE_MS = 60_000;
 /** Older events are too stale to replay: the customer would get a very late reply. */
 export const INBOUND_SWEEP_MAX_AGE_MS = 24 * 3600_000;
-/** Same options as the API's webhook enqueue (apps/api/src/webhooks/webhooks.service.ts). */
+/**
+ * Re-enqueues per event by the sweep, the first included. Attempt `n` waits until the event is
+ * `INBOUND_SWEEP_MIN_AGE_MS * 2^n` old (1, 2, 4 ... 256 min), so the last one comes 4 h 16 min
+ * after receipt and, with the job's own retry window, the replay covers outages of about 4 h 18 min.
+ */
+export const INBOUND_SWEEP_MAX_ATTEMPTS = 9;
+/**
+ * Same options as the API's webhook enqueue (apps/api/src/webhooks/webhooks.service.ts); they must
+ * match. Eight attempts with exponential backoff (1 + 2 + ... + 64 s) keep a job retrying for
+ * about two minutes, long enough to ride out a brief Postgres or Redis blip on its own.
+ */
 export const INBOUND_JOB_OPTIONS = {
-  attempts: 5,
+  attempts: 8,
   backoff: { type: "exponential", delay: 1_000 },
   removeOnComplete: { age: 24 * 3600, count: 10_000 },
   removeOnFail: { age: 7 * 24 * 3600 },
 } as const;
+
+/**
+ * Prefix `safeErrorText` gives a failure BullMQ will not retry (UnrecoverableError). It is how the
+ * sweep tells a permanent failure from a transient one: an event whose `error` starts with it is
+ * never replayed, any other recorded error is.
+ */
+export const UNRECOVERABLE_ERROR_PREFIX = "unrecoverable: ";
 
 const SWEEP_PAGE = 100;
 const silent: Logger = { info: () => {}, warn: () => {}, error: () => {} };
@@ -77,7 +102,9 @@ export async function isEventProcessed(tx: Transaction, eventId: string): Promis
  * Hands an event's pending jobs to their queues, removing each one from `dispatch` as soon as its
  * add succeeds, so a resumed job never repeats one that went through. Throws after trying them all
  * when an add failed: BullMQ retries the ingest, and the sweep re-enqueues it if that is not
- * enough. An event with nothing pending is marked dispatched.
+ * enough. A job whose queue this worker does not have is neither sent nor dropped: it stays in
+ * `dispatch` and is logged as an error, so the event stays unfinished and the bounded sweep tries
+ * it again. An event with nothing pending is marked dispatched.
  */
 export async function flushDispatch(deps: ProcessorDeps, tenantId: string, eventId: string): Promise<void> {
   const logger = deps.logger ?? silent;
@@ -116,7 +143,10 @@ export async function flushDispatch(deps: ProcessorDeps, tenantId: string, event
         continue;
       }
     } else {
-      logger.warn(`no queue ${job.queue} on this worker: ${job.name} of event ${eventId} dropped`);
+      // Kept in `dispatch`: another worker may have the queue (e.g. one with object storage).
+      unsent.push(job);
+      logger.error(`no queue ${job.queue} on this worker: ${job.name} of event ${eventId} is still owed`);
+      continue;
     }
     await save([...unsent, ...pending.slice(i + 1)]);
   }
@@ -146,6 +176,32 @@ function jobNameOf(provider: WhatsAppProvider, event: { provider: string; dedupe
   return result?.kind === "message" ? INGEST_MESSAGE_JOB : result?.kind === "account" ? INGEST_ACCOUNT_JOB : result ? INGEST_STATUS_JOB : undefined;
 }
 
+/** The event is old enough for its next sweep attempt: `INBOUND_SWEEP_MIN_AGE_MS * 2^n` after receipt. */
+function dueForSweep(now: number): SQL {
+  // The counter is capped here too: a hand-edited huge value must not overflow the interval.
+  return sql`${inboundEvents.receivedAt} <= ${new Date(now).toISOString()}::timestamptz - make_interval(
+    secs => ${INBOUND_SWEEP_MIN_AGE_MS / 1000}::double precision * power(2, least(${inboundEvents.sweepAttempts}, ${INBOUND_SWEEP_MAX_ATTEMPTS}))
+  )`;
+}
+
+/**
+ * Counts one replay of the event. Only the update that finds the counter where this sweep read it
+ * applies, so two overlapping sweeps count a replay once. The one that brings the counter to the
+ * maximum logs the event id, once: that line is the hook for a future alert.
+ */
+async function countReplay(deps: InboundSweepDeps, tenantId: string, event: { id: string; sweepAttempts: number }, logger: Logger): Promise<void> {
+  const [row] = await withTenant(deps.db, tenantId, (tx) =>
+    tx
+      .update(inboundEvents)
+      .set({ sweepAttempts: sql`${inboundEvents.sweepAttempts} + 1` })
+      .where(and(eq(inboundEvents.id, event.id), eq(inboundEvents.sweepAttempts, event.sweepAttempts)))
+      .returning({ sweepAttempts: inboundEvents.sweepAttempts }),
+  );
+  if (row?.sweepAttempts === INBOUND_SWEEP_MAX_ATTEMPTS) {
+    logger.error(`inbound event ${event.id} is on its last sweep attempt; if it fails, nothing retries it`);
+  }
+}
+
 async function sweepTenant(deps: InboundSweepDeps, tenantId: string, now: number): Promise<number> {
   const logger = deps.logger ?? silent;
   let after: { receivedAt: Date; id: string } | undefined;
@@ -160,10 +216,13 @@ async function sweepTenant(deps: InboundSweepDeps, tenantId: string, now: number
           dedupeKey: inboundEvents.dedupeKey,
           payload: inboundEvents.payload,
           dispatch: inboundEvents.dispatch,
+          sweepAttempts: inboundEvents.sweepAttempts,
         })
         .from(inboundEvents)
         .where(
           and(
+            // The two fixed bounds give the index its range; the one that depends on each row's
+            // attempts only filters.
             lt(inboundEvents.receivedAt, new Date(now - INBOUND_SWEEP_MIN_AGE_MS)),
             gt(inboundEvents.receivedAt, new Date(now - INBOUND_SWEEP_MAX_AGE_MS)),
             // Only what the inbound worker can handle: a BSP event tied to a channel. `ignored:` rows
@@ -171,10 +230,12 @@ async function sweepTenant(deps: InboundSweepDeps, tenantId: string, now: number
             inArray(inboundEvents.provider, channelProvider.enumValues),
             isNotNull(inboundEvents.channelConnectionId),
             notLike(inboundEvents.dedupeKey, "ignored:%"),
-            // Never processed and not failed, or processed with jobs not handed over yet. The first
-            // clause mirrors inbound_events_unfinished_idx.
-            or(isNull(inboundEvents.processedAt), isNull(inboundEvents.dispatchedAt)),
-            or(isNotNull(inboundEvents.processedAt), isNull(inboundEvents.error)),
+            // Unfinished: the predicate of inbound_events_unfinished_idx.
+            inboundEventUnfinished(inboundEvents),
+            // A permanent failure is never replayed; any other recorded error is.
+            or(isNull(inboundEvents.error), notLike(inboundEvents.error, `${UNRECOVERABLE_ERROR_PREFIX}%`)),
+            lt(inboundEvents.sweepAttempts, INBOUND_SWEEP_MAX_ATTEMPTS),
+            dueForSweep(now),
             ...(after ? [sql`(${inboundEvents.receivedAt}, ${inboundEvents.id}) > (${after.receivedAt}, ${after.id}::uuid)`] : []),
           ),
         )
@@ -188,12 +249,17 @@ async function sweepTenant(deps: InboundSweepDeps, tenantId: string, now: number
         logger.warn(`inbound event ${event.id} has no actionable result; left untouched`);
         continue;
       }
-      // add() ignores an id whose job still exists, so a job BullMQ finished with is removed first.
+      // A job BullMQ still holds (queued, running, in backoff) is left in place and uses no
+      // attempt. One it finished with (failed, completed) swallows add(), so it is removed first.
       const stale = await deps.inboundQueue.getJob(event.id);
-      if (stale && ((await stale.isFailed()) || (await stale.isCompleted()))) await stale.remove();
+      if (stale) {
+        if (!((await stale.isFailed()) || (await stale.isCompleted()))) continue;
+        await stale.remove();
+      }
       const data: InboundJobData = { eventId: event.id, tenantId };
       await deps.inboundQueue.add(name, data, { ...INBOUND_JOB_OPTIONS, jobId: event.id });
       enqueued++;
+      await countReplay(deps, tenantId, event, logger);
     }
     if (events.length < SWEEP_PAGE) return enqueued;
     after = events.at(-1)!;
@@ -202,8 +268,9 @@ async function sweepTenant(deps: InboundSweepDeps, tenantId: string, now: number
 
 /**
  * One sweep pass: for each active tenant (own withTenant transaction) re-enqueues the BSP events
- * received between 60 s and 24 h ago that were never processed or whose downstream jobs were
- * never handed over. A job BullMQ still holds (queued, running, in backoff) is left in place.
+ * received between 60 s and 24 h ago that are unfinished (never processed, or with downstream jobs
+ * not handed over), at most `INBOUND_SWEEP_MAX_ATTEMPTS` times each and never after a permanent
+ * failure. A job BullMQ still holds (queued, running, in backoff) is left in place.
  */
 export async function runInboundSweep(deps: InboundSweepDeps): Promise<InboundSweepResult> {
   const logger = deps.logger ?? silent;

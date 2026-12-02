@@ -452,4 +452,17 @@ describe.skipIf(!hasEnv)("inbound dispatch: downstream jobs are owed by the even
     expect(queue.calls).toEqual([]);
     expect(pub.events).toHaveLength(published);
   });
+
+  it("a row processed before the outbox existed owes nothing: a replay resumes, ingests nothing and closes it", async () => {
+    const { extId, data } = await receive((id, phone) => textPayload(id, phone), "5491100000205");
+    // As migration 0107 leaves it: `dispatch` and `dispatched_at` are both NULL.
+    await migrator.db.update(inboundEvents).set({ processedAt: new Date() }).where(eq(inboundEvents.id, data.eventId));
+    const published = pub.events.length;
+
+    expect(await processIngestMessage({ db: app.db, provider, publisher: pub.publisher }, data)).toEqual(resumed);
+    expect(await messagesWith(extId)).toHaveLength(0);
+    expect(await migrator.db.select().from(contacts).where(eq(contacts.phoneE164, "+5491100000205"))).toHaveLength(0);
+    expect(pub.events).toHaveLength(published);
+    expect(await event(data.eventId)).toMatchObject({ dispatch: [], dispatchedAt: expect.any(Date) });
+  });
 });

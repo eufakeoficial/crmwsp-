@@ -19,7 +19,7 @@ import { OPT_OUT_CONFIRMATION_TEXT } from "@crmwsp/domain";
 import { BSP_HEADER, type InboundWebhookResult, type NormalizedInboundMessage, type WhatsAppProvider } from "@crmwsp/whatsapp";
 import { UnrecoverableError, type Queue } from "bullmq";
 import { and, eq, inArray, ne, sql } from "drizzle-orm";
-import { flushDispatch, isEventProcessed } from "./inbound-dispatch.js";
+import { UNRECOVERABLE_ERROR_PREFIX, flushDispatch, isEventProcessed } from "./inbound-dispatch.js";
 import {
   AI_QUEUE_NAME,
   AI_TURN_JOB,
@@ -469,16 +469,23 @@ export async function processIngestStatus(deps: ProcessorDeps, data: unknown): P
   return out;
 }
 
-/** Error text safe to persist: never driver messages (drizzle embeds query params there). */
+/**
+ * Error text safe to persist: never driver messages (drizzle embeds query params there). A
+ * failure BullMQ will not retry (UnrecoverableError) is marked with `UNRECOVERABLE_ERROR_PREFIX`,
+ * which is what tells the sweep never to replay the event; every other failure is transient to it.
+ */
 export function safeErrorText(err: unknown): string {
-  if (err instanceof UnrecoverableError) return `unrecoverable: ${err.message}`.slice(0, 500);
+  if (err instanceof UnrecoverableError) return `${UNRECOVERABLE_ERROR_PREFIX}${err.message}`.slice(0, 500);
   const e = err as { name?: unknown; code?: unknown; cause?: { code?: unknown } } | undefined;
   const code = e?.cause?.code ?? e?.code;
   const name = typeof e?.name === "string" ? e.name : "Error";
   return typeof code === "string" ? `${name} (pg ${code})` : name;
 }
 
-/** Records the failure on inbound_events.error (own transaction; the failed one rolled back). */
+/**
+ * Records the failure on inbound_events.error (own transaction; the failed one rolled back). The
+ * sweep replays the event later unless the text marks the failure as permanent.
+ */
 export async function recordFailure(db: Database, data: unknown, err: unknown): Promise<void> {
   const d = data as Partial<InboundJobData> | null;
   if (!d || !isUuid(d.tenantId) || !isUuid(d.eventId)) return;

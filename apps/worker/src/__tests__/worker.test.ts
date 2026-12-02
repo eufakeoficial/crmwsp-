@@ -2,8 +2,9 @@ import { randomUUID } from "node:crypto";
 import { inboundEvents, messages, withTenant, type DbHandle } from "@crmwsp/db";
 import { GupshupProvider } from "@crmwsp/whatsapp";
 import { Queue, QueueEvents } from "bullmq";
-import { eq } from "drizzle-orm";
+import { eq, inArray } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { UNRECOVERABLE_ERROR_PREFIX, runInboundSweep } from "../inbound-dispatch.js";
 import { createRedis, INGEST_MESSAGE_JOB } from "../queue.js";
 import { createInboundWorker } from "../worker.js";
 import { APP_URL, MIGRATOR_URL, REDIS_URL, createDb, dropTenants, hasEnv, ingest, seedTenants, textPayload, type SeedTenant } from "./helpers.js";
@@ -105,4 +106,64 @@ describe.skipIf(!hasEnv)("inbound BullMQ worker", () => {
       publisher.disconnect();
     }
   });
+  it("a transient failure stays replayable for the sweep; an unrecoverable one does not", async () => {
+    const connection = createRedis(REDIS_URL as string);
+    const publisher = createRedis(REDIS_URL as string);
+    const events = new QueueEvents(queueName, { connection: createRedis(REDIS_URL as string) });
+    await events.waitUntilReady();
+    const real = new GupshupProvider();
+    const transientId = `wamid-${randomUUID()}`;
+    const provider = {
+      ...real,
+      parseWebhook: (body: { payload?: { id?: string } }, headers: Record<string, string>) => {
+        // Fails every attempt the way an outage would: a plain Error, so BullMQ keeps retrying it.
+        if (body.payload?.id === transientId) throw new Error("boom");
+        return real.parseWebhook(body, headers);
+      },
+    } as unknown as GupshupProvider;
+    const worker = createInboundWorker({ connection, queueName, concurrency: 1, db: app.db, provider, publisher });
+    try {
+      const transient = await ingest(app, A.token, `msg:${transientId}`, textPayload(transientId, "5491100000097"));
+      // Event whose payload does not contain a message for its dedupe key -> UnrecoverableError.
+      const permanent = await ingest(app, A.token, `msg:nope-${randomUUID()}`, textPayload(`x-${randomUUID()}`));
+      const opts = { attempts: 2, backoff: { type: "fixed", delay: 10 } } as const;
+      const exhausted = await queue.add(INGEST_MESSAGE_JOB, { eventId: transient, tenantId: A.tenantId }, { jobId: transient, ...opts });
+      await expect(exhausted.waitUntilFinished(events, 10_000)).rejects.toThrow();
+      const bad = await queue.add(INGEST_MESSAGE_JOB, { eventId: permanent, tenantId: A.tenantId }, { jobId: permanent, ...opts });
+      await expect(bad.waitUntilFinished(events, 10_000)).rejects.toThrow();
+      expect((await queue.getJob(transient))?.attemptsMade).toBe(2);
+      expect((await queue.getJob(permanent))?.attemptsMade).toBe(1);
+
+      // What tells the sweep a failure worth replaying apart from one that is not.
+      // sweep_attempts is not asserted: sweeps of other test files run in parallel over every tenant.
+      const rows = await withTenant(app.db, A.tenantId, (tx) =>
+        tx.select().from(inboundEvents).where(inArray(inboundEvents.id, [transient, permanent])),
+      );
+      expect(rows.find((r) => r.id === transient)).toMatchObject({ processedAt: null, error: "Error" });
+      expect(rows.find((r) => r.id === permanent)?.error?.startsWith(UNRECOVERABLE_ERROR_PREFIX)).toBe(true);
+
+      // The next tick, a minute after both were received: only the transient one is replayed.
+      const calls: Array<[string, { eventId: string; tenantId: string }]> = [];
+      await runInboundSweep({
+        db: app.db,
+        provider: real,
+        inboundQueue: {
+          add: async (name: string, data: { eventId: string; tenantId: string }) => {
+            calls.push([name, data]);
+            return {} as never;
+          },
+          getJob: async () => undefined,
+        },
+        now: () => new Date(Date.now() + 120_000),
+      });
+      // Other tests of this file may leave unfinished events of tenant A: look only at these two.
+      const replayed = calls.map(([, d]) => d.eventId).filter((id) => id === transient || id === permanent);
+      expect(replayed).toEqual([transient]);
+    } finally {
+      await worker.close();
+      await events.close();
+      connection.disconnect();
+      publisher.disconnect();
+    }
+  }, 20_000);
 });
