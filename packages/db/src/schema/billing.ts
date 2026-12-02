@@ -105,6 +105,11 @@ export const subscriptionCharges = pgTable(
     couponCode: text("coupon_code"),
     /** Referral credits (20% each) consumed by this charge (migration 0072). */
     referralCredits: integer("referral_credits").notNull().default(0),
+    /**
+     * Credits of the discount that could not be consumed when the charge settled (migration 0108):
+     * greater than 0 means the discount is not backed by credits and the charge needs platform review.
+     */
+    referralCreditShortfall: integer("referral_credit_shortfall").notNull().default(0),
     createdBy: uuid("created_by"),
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
     updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),

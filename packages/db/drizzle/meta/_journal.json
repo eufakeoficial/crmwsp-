@@ -644,6 +644,13 @@
       "when": 1793070000000,
       "tag": "0107_inbound_events_dispatch",
       "breakpoints": true
+    },
+    {
+      "idx": 108,
+      "version": "7",
+      "when": 1793080000000,
+      "tag": "0108_referral_credit_double_spend",
+      "breakpoints": true
     }
   ]
 }
