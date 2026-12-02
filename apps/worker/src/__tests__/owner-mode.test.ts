@@ -329,6 +329,29 @@ describe.skipIf(!hasDb)("owner mode (F9) inbound routing and commands", () => {
     expect(emails[0]?.to).toContain("@example.test");
   });
 
+  it("a lost owner-command add fails the ingest and is retried without a second command", async () => {
+    const extId = `wamid-${randomUUID()}`;
+    const eventId = await ingest(app, A.token, `msg:${extId}`, textPayload(extId, OWNER_A, "/ventas", "Dueño"));
+    const data = { eventId, tenantId: A.tenantId };
+    const broken = { ...ingestDeps, ownerQueue: { add: async () => {
+      throw new Error("redis blip");
+    } } };
+    await expect(processIngestMessage(broken, data)).rejects.toThrow("redis blip");
+
+    const jobs: QueuedJob[] = [];
+    expect(await processIngestMessage({ ...ingestDeps, ownerQueue: fakeQueue(jobs) }, data)).toEqual({
+      conversationId: "",
+      messageId: "",
+      duplicate: true,
+    });
+    expect(jobs).toHaveLength(1);
+    expect(jobs[0]).toMatchObject({ name: OWNER_COMMAND_JOB, opts: expect.objectContaining({ jobId: expect.stringMatching(/^owner-cmd-/u) }) });
+    const commands = await withTenant(app.db, A.tenantId, (tx) =>
+      tx.select().from(ownerCommands).where(eq(ownerCommands.inboundExternalId, extId)),
+    );
+    expect(commands).toHaveLength(1);
+  });
+
   it("a demoted member loses owner mode even with a verified phone", async () => {
     await dangerouslyWithoutTenant(migrator.db, (tx) =>
       tx

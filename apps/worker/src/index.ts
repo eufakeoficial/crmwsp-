@@ -7,7 +7,8 @@ import { createDb } from "@crmwsp/db";
 import { createDefaultWhatsAppProvider } from "@crmwsp/whatsapp";
 import { Queue } from "bullmq";
 import { createAiWorker, createBspMediaLoader } from "./ai/index.js";
-import { AI_QUEUE_NAME, OUTBOUND_QUEUE_NAME, createRedis } from "./queue.js";
+import { createInboundSweepWorker, INBOUND_SWEEP_QUEUE_NAME, scheduleInboundSweep } from "./inbound-dispatch.js";
+import { AI_QUEUE_NAME, INBOUND_QUEUE_NAME, OUTBOUND_QUEUE_NAME, createRedis } from "./queue.js";
 import { createInboundWorker } from "./worker.js";
 import { POLICY_MONITOR_QUEUE_NAME, createPolicyMonitorWorker, schedulePolicyMonitorTick } from "./policy-monitor/index.js";
 import { createOutboundWorker } from "./outbound.js";
@@ -32,6 +33,7 @@ import {
 
 export * from "./queue.js";
 export * from "./processors.js";
+export * from "./inbound-dispatch.js";
 export * from "./status.js";
 export * from "./outbound.js";
 export * from "./ai/index.js";
@@ -104,6 +106,21 @@ function main(): void {
   });
   worker.on("failed", (job, err) =>
     logger.warn(`job ${job?.name ?? "?"} ${job?.id ?? "?"} failed (${err.name}), attempt ${job?.attemptsMade ?? 0}`),
+  );
+
+  // Sweep (ADR 0028): re-enqueues BSP events whose job never ran or whose downstream jobs were
+  // never handed over. Needs no master keys, like the inbound worker itself.
+  const inboundQueue = new Queue(INBOUND_QUEUE_NAME, { connection: createRedis(redisUrl) });
+  const inboundSweepQueue = new Queue(INBOUND_SWEEP_QUEUE_NAME, { connection: createRedis(redisUrl) });
+  const inboundSweep = createInboundSweepWorker({
+    connection: createRedis(redisUrl),
+    db: db.db,
+    provider: createDefaultWhatsAppProvider(),
+    inboundQueue,
+    logger,
+  });
+  void scheduleInboundSweep(inboundSweepQueue).catch((err: unknown) =>
+    logger.warn(`inbound sweep scheduler not registered (${err instanceof Error ? err.name : "unknown"})`),
   );
 
   // SaaS subscription settlement (NOWPayments, ADR 0013): needs no master keys. Without
@@ -326,8 +343,8 @@ function main(): void {
     if (closing) return;
     closing = true;
     // worker.close() waits for in-flight jobs to finish.
-    void Promise.allSettled([worker.close(), subscriptionWorker.close(), supportEmailWorker.close(), policyMonitorWorker.close(), policyMonitorQueue.close(), subscriptionQueue.close(), outbound?.close(), ai?.close(), followUps?.close(), notificationsWorker?.close(), mediaWorker?.close(), capiWorker?.close(), metaAdsWorker?.close(), templateSyncWorker?.close(), webhooksWorker?.close(), broadcastWorker?.close(), ownerWorker?.close(), orderExtractionWorker?.close()])
-      .then(() => Promise.allSettled([aiQueue.close(), outboundQueue?.close(), followUpQueue?.close(), notificationQueue?.close(), mediaQueue?.close(), capiQueue?.close(), metaAdsQueue?.close(), templateSyncQueue?.close(), webhookQueue?.close(), broadcastQueue?.close(), ownerQueue.close(), orderExtractionQueue.close()]))
+    void Promise.allSettled([worker.close(), inboundSweep.close(), subscriptionWorker.close(), supportEmailWorker.close(), policyMonitorWorker.close(), policyMonitorQueue.close(), subscriptionQueue.close(), outbound?.close(), ai?.close(), followUps?.close(), notificationsWorker?.close(), mediaWorker?.close(), capiWorker?.close(), metaAdsWorker?.close(), templateSyncWorker?.close(), webhooksWorker?.close(), broadcastWorker?.close(), ownerWorker?.close(), orderExtractionWorker?.close()])
+      .then(() => Promise.allSettled([aiQueue.close(), inboundQueue.close(), inboundSweepQueue.close(), outboundQueue?.close(), followUpQueue?.close(), notificationQueue?.close(), mediaQueue?.close(), capiQueue?.close(), metaAdsQueue?.close(), templateSyncQueue?.close(), webhookQueue?.close(), broadcastQueue?.close(), ownerQueue.close(), orderExtractionQueue.close()]))
       .then(() => Promise.allSettled([db.close(), connection.quit(), publisher.quit(), lockRedis?.quit()]))
       .finally(() => process.exit(0));
   };

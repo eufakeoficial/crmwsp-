@@ -95,7 +95,7 @@ describe.skipIf(!hasEnv)("inbound BullMQ worker", () => {
       await (await queue.getJob(eventId))?.remove();
       const third = await queue.add(INGEST_MESSAGE_JOB, data, { jobId: eventId });
       const r3 = (await third.waitUntilFinished(events, 10_000)) as { duplicate: boolean; messageId: string };
-      expect(r3).toEqual({ ...r1, duplicate: true });
+      expect(r3).toMatchObject({ duplicate: true });
       const rows = await withTenant(app.db, A.tenantId, (tx) => tx.select().from(messages).where(eq(messages.externalId, extId)));
       expect(rows).toHaveLength(1);
     } finally {

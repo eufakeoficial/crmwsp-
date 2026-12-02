@@ -14,6 +14,15 @@ import { tenants } from "./tenants.js";
  * not part of the TS `channelProvider` enum on purpose (channels never use it); code reading
  * those rows filters by provider in SQL.
  */
+
+/** A job the worker still owes to `queue` on behalf of a processed event (ADR 0028). Ids only. */
+export interface InboundDispatchJob {
+  queue: string;
+  name: string;
+  data: unknown;
+  jobId: string;
+}
+
 export const inboundEvents = pgTable(
   "inbound_events",
   {
@@ -28,11 +37,18 @@ export const inboundEvents = pgTable(
     signatureValid: boolean("signature_valid").notNull(),
     receivedAt: timestamp("received_at", { withTimezone: true }).notNull().defaultNow(),
     processedAt: timestamp("processed_at", { withTimezone: true }),
+    /** Downstream jobs not handed to their queues yet; NULL = never recorded. */
+    dispatch: jsonb("dispatch").$type<InboundDispatchJob[]>(),
+    /** Set once `dispatch` is empty. */
+    dispatchedAt: timestamp("dispatched_at", { withTimezone: true }),
     error: text("error"),
   },
   (t) => [
     unique("inbound_events_provider_dedupe_unique").on(t.provider, t.dedupeKey),
     index("inbound_events_tenant_id_id_idx").on(t.tenantId, t.id),
+    index("inbound_events_unfinished_idx")
+      .on(t.tenantId, t.receivedAt)
+      .where(sql`${t.processedAt} IS NULL OR ${t.dispatchedAt} IS NULL`),
   ],
 );
 

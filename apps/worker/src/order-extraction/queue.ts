@@ -1,6 +1,5 @@
-import type { Queue } from "bullmq";
+import type { InboundDispatchJob } from "@crmwsp/db";
 import type { OrderSourceKind } from "@crmwsp/ai";
-import type { Logger } from "../processors.js";
 
 export const ORDER_EXTRACTION_QUEUE_NAME = "order-extraction";
 export const EXTRACT_ORDER_JOB = "extract-order";
@@ -35,21 +34,10 @@ export function orderSourceOf(mimeType: string | null | undefined): OrderSourceK
 }
 
 /**
- * Ingest hook: schedules order detection for an inbound media message. Best effort: the message is
- * already committed, so an enqueue failure only loses the detection (logged without data).
+ * The job the ingest records for an order-candidate media message, or null when the mime type
+ * cannot carry an order (the AI turn runs instead). The worker hands it over after the commit.
  */
-export async function enqueueOrderExtraction(
-  queue: Pick<Queue, "add"> | undefined,
-  data: ExtractOrderJobData,
-  mimeType: string | null | undefined,
-  logger: Logger,
-): Promise<boolean> {
-  if (!queue || orderSourceOf(mimeType) === null) return false;
-  try {
-    await queue.add(EXTRACT_ORDER_JOB, data, { ...EXTRACT_ORDER_JOB_OPTIONS, jobId: extractOrderJobId(data.messageId) });
-    return true;
-  } catch (err) {
-    logger.warn(`could not enqueue extract-order (${err instanceof Error ? err.name : "unknown"})`);
-    return false;
-  }
+export function orderExtractionJob(data: ExtractOrderJobData, mimeType: string | null | undefined): InboundDispatchJob | null {
+  if (orderSourceOf(mimeType) === null) return null;
+  return { queue: ORDER_EXTRACTION_QUEUE_NAME, name: EXTRACT_ORDER_JOB, data, jobId: extractOrderJobId(data.messageId) };
 }
